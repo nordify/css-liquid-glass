@@ -458,6 +458,9 @@ const REFL_FADE = 0.22;
  *  the reflected content shows them as stairs unless the blur covers them. */
 const REFL_BLUR = 1;
 const REFL_BLUR_PER_STEP = 1.4;
+/** Spare overhang in px: the filter's own margin, and tiles laid into a box a
+ *  little larger than the one they were baked for. */
+const PAD_SPARE = 4;
 
 type V3 = [number, number, number];
 const dot3 = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -483,7 +486,8 @@ export type ReflectionMap = {
   prod: Record<Axis, Record<Corner, string>>;
   /** Fresnel weight as nine-slice alpha tiles, applied inside the filter. */
   mask: Tiles;
-  /** Overhang of the layer: top, right, bottom, left. */
+  /** Overhang of the layer: top, right, bottom, left. Only as far as a
+   *  visible pixel reads: the backdrop is captured with every frame. */
   pad: ReflectAvail;
   scale: number;
   blur: number;
@@ -566,6 +570,19 @@ export function buildReflection(
       D <= rimW ? 0 : fadeEnd > rimW ? REFL_INNER * (1 - smootherstep((D - rimW) / (fadeEnd - rimW))) : 0;
     return Math.min(1, Math.max(REFL_FLOOR, fres + (1 - fres) * tir) * strength * inner);
   };
+
+  const scale = 2 * peak * R;
+  const blur = Math.max(REFL_BLUR, (scale / 255) * REFL_BLUR_PER_STEP);
+
+  // The mirror reaches L only at the inner end of the ring, where its weight
+  // is long 0. What shows ends at `fadeEnd`, plus what the blur pulls in.
+  const spread = Math.ceil(3 * blur) + PAD_SPARE;
+  const overhang = (k: number) => {
+    let far = spread;
+    for (let D = 0; D <= fadeEnd + spread; D++) far = Math.max(far, k * L * reachAt(D) - D + PAD_SPARE);
+    return Math.ceil(far);
+  };
+  const tight = pad.map((p, i) => Math.min(p, overhang([kT, kR, kB, kL][i]!))) as ReflectAvail;
 
   const maskReach = Math.max(2, Math.floor(short / 2));
 
@@ -660,9 +677,9 @@ export function buildReflection(
         left: maskEdge("left"),
       },
     },
-    pad,
-    scale: 2 * peak * R,
-    blur: Math.max(REFL_BLUR, ((2 * peak * R) / 255) * REFL_BLUR_PER_STEP),
+    pad: tight,
+    scale,
+    blur,
   };
 }
 

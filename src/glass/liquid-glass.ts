@@ -62,17 +62,6 @@ const BAKE_SETTLE_MS = 650;
 const AVAIL_STEP = 8;
 /** Filter region margin around the box. */
 const REGION = 2;
-/* Least time between two redraws of the glass. Scroll events come once per
-   frame; 13 ms skips every other one at 120 Hz and none at 60 Hz. The glass
-   then trails the page by one frame at most, which is not visible in
-   motion, and its GPU work is halved just where the frames are shortest.
-   A frame that arrives late is a dropped frame, the GPU did not make it: for
-   a moment the gap grows, to 25 ms after one dropped frame, 50 ms after
-   three in a row. Fast scrolling hides the lag that costs. */
-const TICK_GAP_MS = [13, 25, 50];
-const TICK_HOLD_MS = 600;
-/** A frame this long after the last one is a pause, not a dropped frame. */
-const TICK_PAUSE_MS = 120;
 /* Resolution of the precomputed fields, relative to CSS pixels. Every image
    in a backdrop filter is copied to the compositor with every frame, so the
    fields are kept small: they are smooth, and the reflection's is blurred
@@ -239,7 +228,7 @@ function layField(field: Field, tiles: Tiles, w: number, h: number, ox = 0, oy =
 
 type Box = { x: number; y: number; width: number; height: number };
 
-const boxOf = (f: SVGFilterElement): Box => ({
+const boxOf = (f: SVGElement): Box => ({
   x: +f.getAttribute("x")!,
   y: +f.getAttribute("y")!,
   width: +f.getAttribute("width")!,
@@ -255,13 +244,7 @@ async function renderFilter(f: SVGFilterElement, box: Box, scale: number) {
     // meet, a seam rendered small would stay as a visible line.
     `<svg xmlns="${SVG_NS}" width="${w}" height="${h}" viewBox="${x} ${y} ${w} ${h}">` +
     `${f.outerHTML}<rect x="${x}" y="${y}" width="${w}" height="${h}" filter="url(#f)"/></svg>`;
-  const img = new Image();
-  img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-  // onload, not decode(): decode() can hang on SVG images.
-  await new Promise((resolve, reject) => {
-    img.onload = resolve;
-    img.onerror = reject;
-  });
+  const img = await loaded(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(w * scale);
   canvas.height = Math.round(h * scale);
@@ -269,14 +252,21 @@ async function renderFilter(f: SVGFilterElement, box: Box, scale: number) {
   return decoded(canvas.toDataURL("image/png"));
 }
 
+/** The image behind `url`, once it is there. onload, not decode(): decode()
+ *  can hang on SVG images. */
+async function loaded(url: string) {
+  const img = new Image();
+  await new Promise((resolve, reject) => {
+    img.onload = resolve;
+    img.onerror = reject;
+    img.src = url;
+  });
+  return img;
+}
+
 /** Resolves once `url` is decoded, so the first frame that uses it has the image. */
 async function decoded(url: string) {
-  await new Promise((resolve, reject) => {
-    const check = new Image();
-    check.onload = resolve;
-    check.onerror = reject;
-    check.src = url;
-  });
+  await loaded(url);
   return url;
 }
 
@@ -295,12 +285,7 @@ function renderField(live: SVGFilterElement, out: string, cut: string, box: Box,
 /** Two grey field images of the same size as one packed grey + alpha PNG. */
 async function packImages(xUrl: string, yUrl: string) {
   const read = async (url: string) => {
-    const img = new Image();
-    img.src = url;
-    await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = reject;
-    });
+    const img = await loaded(url);
     const c = document.createElement("canvas");
     c.width = img.width;
     c.height = img.height;
@@ -370,7 +355,94 @@ async function bakeFilter(live: SVGFilterElement, xOut: string, yOut: string, cu
   }
   document.getElementById(f.id)?.remove();
   live.after(f);
-  return f.id;
+  return f;
+}
+
+/**
+ * The baked refraction and reflection as one filter for the merged
+ * layer, so the page behind the glass is captured and filtered once instead
+ * of twice. The same steps in the same order: the pane (displaced, frosted,
+ * tinted), then the reflection over it. `refr` is laid out for the element's
+ * box, the layer overhangs it by `pad`, so its primitives move by that much.
+ */
+function mergeFilters(id: string, refr: SVGFilterElement, refl: SVGFilterElement, pad: ReflectAvail, w: number, h: number, blur: number, saturate: number) {
+  const [pt, , , pl] = pad;
+  const f = refl.cloneNode(false) as SVGFilterElement;
+  f.id = id;
+  const region = boxOf(refr);
+  const pane = { x: region.x + pl, y: region.y + pt, width: region.width, height: region.height };
+  for (const n of refr.children) {
+    const c = f.appendChild(n.cloneNode(true)) as Element;
+    for (const [k, v] of Object.entries(pane)) c.setAttribute(k, String(v));
+  }
+  const box = { x: pl, y: pt, width: w, height: h };
+  if (blur > 0) el(f, "feGaussianBlur", { ...pane, stdDeviation: blur });
+  el(f, "feColorMatrix", { ...box, type: "saturate", values: saturate, result: "frost" });
+  el(f, "feFlood", { ...box, style: "flood-color: var(--lg-tint, transparent)", result: "tint" });
+  for (const n of refl.children) f.append(n.cloneNode(true));
+  (f.lastElementChild as Element).setAttribute("result", "mirror");
+  const merge = el(f, "feMerge", box);
+  for (const part of ["frost", "tint", "mirror"]) el(merge, "feMergeNode", { in: part });
+  document.getElementById(id)?.remove();
+  refl.after(f);
+}
+
+/** A baked filter that follows the width without a new bake. */
+type StretchFilter = { id: string; h: number; minW: number; stretch: (w: number) => void };
+
+/**
+ * A copy of the merged filter for a box whose width changes. Along the
+ * straight run every image in it is constant or linear, so each is cut into
+ * two caps that keep their size and a middle that stretches. A width
+ * animation then moves a few numbers instead of going back to the live
+ * graphs. Three images instead of one cost more while scrolling, so this is
+ * only for the time the size moves. `r` is the corner radius.
+ */
+async function stretchFilter(merged: SVGFilterElement, id: string, pad: ReflectAvail, w: number, h: number, r: number): Promise<StretchFilter> {
+  const f = merged.cloneNode(true) as SVGFilterElement;
+  f.id = id;
+  // The cuts lie on whole pixels, so the pieces meet without a seam.
+  const cap = Math.ceil(r) + 1;
+  const from = pad[3] + cap;
+  const to = pad[3] + w - cap;
+  const lefts = new Set<Element>();
+  const rights = new Set<Element>();
+  for (const whole of f.querySelectorAll("feImage")) {
+    const { x, y, width, height } = boxOf(whole);
+    const result = whole.getAttribute("result")!;
+    const img = await loaded(whole.getAttribute("href")!);
+    const texels = img.width / width;
+    const merge = el(f, "feMerge", { x, y, width, height, result });
+    whole.after(merge);
+    for (const [part, a, b] of [["l", x, from], ["m", from, to], ["r", to, x + width]] as const) {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.ceil((b - a) * texels));
+      canvas.height = img.height;
+      canvas.getContext("2d")!.drawImage(img, (a - x) * texels, 0, (b - a) * texels, img.height, 0, 0, canvas.width, canvas.height);
+      const piece = image({ x: a, y, width: b - a, height, result: result + part, href: await decoded(canvas.toDataURL()) });
+      merge.before(piece);
+      el(merge, "feMergeNode", { in: result + part });
+      if (part === "l") lefts.add(piece);
+      if (part === "r") rights.add(piece);
+    }
+    whole.remove();
+  }
+  const spans = [f, ...f.children]
+    .filter((n) => n.hasAttribute("width") && !lefts.has(n) && !rights.has(n))
+    .map((n) => [n, +n.getAttribute("width")! - w] as const);
+  const ends = [...rights].map((n) => [n, +n.getAttribute("x")! - w] as const);
+  document.getElementById(id)?.remove();
+  merged.after(f);
+  return {
+    id,
+    h,
+    // Below two diameters the tilt depends on the width, so it needs a bake.
+    minW: Math.max(4 * r, 2 * cap + 1),
+    stretch(to) {
+      for (const [n, rest] of spans) setAttr(n, "width", to + rest);
+      for (const [n, rest] of ends) setAttr(n, "x", to + rest);
+    },
+  };
 }
 
 /**
@@ -462,6 +534,8 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
   }
   const refractId = `lg-refract-${uid}`;
   const reflectId = `lg-reflect-${uid}`;
+  const mergedId = `lg-glass-${uid}`;
+  const stretchId = `lg-stretch-${uid}`;
 
   host.classList.add("lg-host");
   host.style.borderRadius = `${radius}px`;
@@ -539,10 +613,14 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
      the pill); z-index lifts it above the pane when painting. */
 
   const reflectLayer = layer(root, "lg-layer lg-reflect");
-  reflectLayer.hidden = true;
   const causticWrap = layer(root, "lg-layer lg-caustic");
   layer(causticWrap, "lg-caustic-ring");
   const pane = layer(root, "lg-layer lg-pane");
+  // Stands in for the pane and the reflection once both are baked (see show).
+  // Its own element, right after the pane and without a z-index: what the page
+  // lays over the glass has to stay above the opaque picture.
+  const mergedLayer = layer(root, "lg-layer lg-merged");
+  mergedLayer.hidden = true;
   const fold = layer(root, "lg-layer lg-edge lg-fold");
   const glint = layer(root, "lg-layer lg-edge lg-glint");
   const rimLayer = layer(root, "lg-layer lg-edge lg-rim");
@@ -667,9 +745,21 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
   setBackdrop(rimLayer, bevel("rim", 0.84, 2.2));
 
   const frost = `${blur > 0 ? ` blur(${blur}px)` : ""} saturate(${saturate})`;
-  const setPane = (v: string) => setBackdrop(pane, v);
-  const setRefl = (v: string) => setBackdrop(reflectLayer, v);
-  setPane(frost.trim());
+  /** The pane and the reflection, each with its own filter. */
+  const showLayers = (paneFilter: string, reflFilter: string) => {
+    setBackdrop(pane, paneFilter);
+    if (reflFilter) setBackdrop(reflectLayer, reflFilter);
+    pane.hidden = false;
+    reflectLayer.hidden = !reflFilter;
+    mergedLayer.hidden = true;
+  };
+  /** Both as one, with the filter `id`. */
+  const showMerged = (id: string) => {
+    setBackdrop(mergedLayer, `url(#${id})`);
+    pane.hidden = reflectLayer.hidden = true;
+    mergedLayer.hidden = false;
+  };
+  showLayers(frost.trim(), "");
 
   /* --- State --------------------------------------------------------------- */
 
@@ -691,6 +781,10 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
   let pendRefr = false;
   let pendRefl = false;
   let bakedOnce = false;
+  // The baked copies for the current geometry, null while they are not ready.
+  let refrBaked: SVGFilterElement | null = null;
+  let reflBaked: SVGFilterElement | null = null;
+  let stretchy: StretchFilter | null = null;
   let lastSpot = "";
 
   const measureAvail = (): ReflectAvail => {
@@ -699,10 +793,8 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
     return [q(r.top), q(innerWidth - r.right), q(innerHeight - r.bottom), q(r.left)];
   };
 
-  /** Lays every tile into the current box. Never bakes. */
-  const sync = () => {
-    host.style.setProperty("--lg-r", `${Math.max(0.01, Math.min(radius, w / 2, h / 2))}px`);
-
+  /** Lays the live graphs' tiles into the current box. Never bakes. */
+  const layTiles = () => {
     if (refr) {
       layField(refrField, refr.slice, w, h);
       for (const slot of SLOTS) setRect(tiltTiles[slot]!, sliceRect(slot, w, h, refr.tilt.r, refr.tilt.reach));
@@ -735,7 +827,11 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
         setRect(reflMask[slot]!, r.w < 0.5 || r.h < 0.5 ? { ...r, w: 0, h: 0 } : r);
       }
     }
+  };
 
+  /** Brings every layer to the current size. */
+  const sync = () => {
+    host.style.setProperty("--lg-r", `${Math.max(0.01, Math.min(radius, w / 2, h / 2))}px`);
     place();
     const arcs = buildBevelArcs(w, h);
     setStyle(glint, "--lg-arc-glint", arcs.glint);
@@ -771,6 +867,24 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
     }
   };
 
+  /** Puts the best filters there are on the layers: both baked, one merged
+   *  filter on a layer of its own; only the width moved since, that one
+   *  stretched; otherwise each layer its own. */
+  const show = () => {
+    const settled = !!refrBaked && (!refl || !!reflBaked);
+    host.toggleAttribute("data-lg-sizing", !settled);
+    if (refl && refrBaked && reflBaked) {
+      mergeFilters(mergedId, refrBaked, reflBaked, refl.pad, w, h, blur, saturate);
+      showMerged(mergedId);
+    } else if (refl && !refrBaked && stretchy?.h === h && w >= stretchy.minW) {
+      stretchy.stretch(w);
+      showMerged(stretchy.id);
+    } else {
+      layTiles();
+      showLayers(`url(#${refrBaked?.id ?? refractId})${frost}`, refl ? `url(#${reflBaked?.id ?? reflectId})` : "");
+    }
+  };
+
   /* Live graph while the size moves, precomputed fields once it settles.
      The first bake goes at once: until it lands, the glass costs its live
      graphs (some 70 primitives and their tile images). Later changes wait
@@ -782,15 +896,16 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
     if (rKey !== refrKey) {
       refrKey = rKey;
       pendRefr = true;
-      setPane(`url(#${refractId})${frost}`);
+      refrBaked = null;
       if (!ringKey.startsWith(`${rKey}@`)) clearRings();
     }
     if (fKey !== reflKey) {
       reflKey = fKey;
       pendRefl = true;
-      if (refl) setRefl(`url(#${reflectId})`);
+      reflBaked = null;
     }
     if (!pendRefr && !pendRefl) return;
+    show();
     clearTimeout(fieldTimer);
     fieldTimer = window.setTimeout(async () => {
       const doRefr = pendRefr;
@@ -798,17 +913,19 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
       pendRefr = pendRefl = false;
       const field = refr!;
       const map = refl;
-      const res = fieldScales(w, h, Math.min(field.slice.r, w / 2, h / 2));
+      const r = Math.min(field.slice.r, w / 2, h / 2);
+      const res = fieldScales(w, h, r);
+      layTiles(); // the bake reads the live graphs
       try {
         if (doRefr) {
           const region = { x: -REGION, y: -REGION, width: w + 2 * REGION, height: h + 2 * REGION };
-          const refrBaked = await bakeFilter(refrFilter, "rxt", "ry", "rmapya", res.y, {
+          const f = await bakeFilter(refrFilter, "rxt", "ry", "rmapya", res.y, {
             box: region,
             fields: refractionField(field, w, h, { x: region.x, y: region.y, w: region.width, h: region.height }, res.y, res.x),
           });
           if (rKey === refrKey) {
             // Still the size it was baked for.
-            setPane(`url(#${refrBaked})${frost}`);
+            refrBaked = f;
             bakedOnce = true;
           }
         }
@@ -818,37 +935,54 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
           // of it but the blur's reach into the box.
           const m = Math.ceil(3 * map.blur) + REGION;
           const mask: BakeMask = { result: "fmask", parts: SLOTS.map((slot) => `fm${slot}`), box, scale: FIELD_SCALE };
-          const reflBaked = await bakeFilter(reflFilter, "fx", "fy", "fmapya", res.refl, {
+          const f = await bakeFilter(reflFilter, "fx", "fy", "fmapya", res.refl, {
             box: { x: box.x - m, y: box.y - m, width: box.width + 2 * m, height: box.height + 2 * m },
             mask,
           });
-          if (fKey === reflKey) setRefl(`url(#${reflBaked})`);
+          if (fKey === reflKey) reflBaked = f;
         }
+        show();
         await applyRings();
+        const merged = document.getElementById(mergedId) as SVGFilterElement | null;
+        if (map && merged && w >= 4 * r && rKey === refrKey && fKey === reflKey) {
+          const next = await stretchFilter(merged, stretchId, map.pad, w, h, r);
+          if (map === refl) stretchy = next;
+        }
       } catch {
         // Canvas or SVG image unavailable: the live graph stays, it only costs more.
       }
     }, bakedOnce ? 300 : 0);
   };
 
+  /** Cuts the overhanging layers back to the outline. On whole device pixels,
+   *  like the browser draws the pane: a clip-path is antialiased, and on a
+   *  host at a fractional position its outer row would come out half drawn. */
+  const clipReflection = () => {
+    if (!refl) return;
+    const r = host.getBoundingClientRect();
+    const off = (v: number) => Math.round(v * devicePixelRatio) / devicePixelRatio - v;
+    const [pt, pr, pb, pl] = refl.pad;
+    const inset = [pt + off(r.top), pr - off(r.right), pb - off(r.bottom), pl + off(r.left)];
+    const clip = `inset(${inset.map((v) => `${+v.toFixed(3)}px`).join(" ")} round var(--lg-r))`;
+    for (const l of [reflectLayer, mergedLayer]) {
+      setStyle(l, "clip-path", clip);
+      setStyle(l, "-webkit-clip-path", clip);
+    }
+  };
+
   /** New reflection map: when the bake size or the free space around changes. */
   const rebuildReflection = () => {
     refl = reflect && avail ? buildReflection(reflSize.w, reflSize.h, radius, rim, reflectStrength, avail) : null;
     reflKey = "";
-    reflectLayer.hidden = !refl;
-    if (!refl) return;
+    reflBaked = stretchy = null;
+    if (!refl) return show(); // the pane may have been drawn by the merged filter
 
     setFieldImages(reflField, refl);
     setAttr(reflBlur, "stdDeviation", refl.blur);
     const [pt, pr, pb, pl] = refl.pad;
-    // Same shape as the mask: keeps the filter work to the outline instead
-    // of the whole overhang.
-    const clip = `inset(${pt}px ${pr}px ${pb}px ${pl}px round var(--lg-r))`;
-    reflectLayer.style.inset = `${-pt}px ${-pr}px ${-pb}px ${-pl}px`;
-    setStyle(reflectLayer, "clip-path", clip);
-    setStyle(reflectLayer, "-webkit-clip-path", clip);
+    for (const l of [reflectLayer, mergedLayer]) l.style.inset = `${-pt}px ${-pr}px ${-pb}px ${-pl}px`;
+    clipReflection();
     for (const slot of SLOTS) setAttr(reflMask[slot]!, "href", refl.mask.img[slot]!);
-    setRefl(`url(#${reflectId})`);
   };
 
   const bake = (short: number) => {
@@ -862,7 +996,6 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
     // otherwise it would rebuild on every frame of a width animation.
     reflSize = { w, h };
     rebuildReflection();
-    setPane(`url(#${refractId})${frost}`);
   };
 
   const onResize = () => {
@@ -917,6 +1050,7 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
       place();
       const next = measureAvail();
       if (!refr) return;
+      clipReflection();
       // Only rebuild when the overhang actually changes: with room to spare
       // on every side, moving or resizing the element gives the same map.
       const short = Math.min(reflSize.w, reflSize.h);
@@ -929,48 +1063,19 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
     }, 220);
   };
 
-  // Chromium redraws the glass only when something changes under its own
-  // outline. The reflection also reads the area around it, so while the page
-  // scrolls past with nothing changing right underneath (one flat colour),
-  // the reflection holds a stale picture and catches up in a jump: a flicker.
-  // The fill changes in a frame callback, once per frame at most: two
-  // toggles in one frame would cancel out. A frame that comes too soon after
-  // the last redraw passes the toggle on to the next frame, so the last
-  // position of a scroll is always drawn.
-  let tickAt = -Infinity;
+  // Chromium redraws the glass when something changes under its own outline.
+  // The reflection also reads the area around it, so content that changes only
+  // there (a video next to the glass) leaves a stale picture in it. refresh()
+  // changes the fill under the glass for that, once per frame at most: two
+  // toggles in one frame would cancel out. Scrolling needs none of it: the
+  // page moving under the glass is a change in itself.
   let tickReq = 0;
-  let frameAt = -Infinity;
-  // The display's frame time, learnt from the shortest gap seen; it creeps
-  // up so a move to a slower display is learnt too.
-  let frameMs = 50;
-  let gap = TICK_GAP_MS[0]!;
-  let gapUntil = -Infinity;
-  const applyTick = (now: number) => {
-    tickReq = 0;
-    const dt = now - frameAt;
-    frameAt = now;
-    if (dt < TICK_PAUSE_MS) {
-      frameMs = Math.min(Math.max(4, dt), frameMs * 1.02);
-      const level = dt >= 4 * frameMs + 2 ? 2 : dt >= 2 * frameMs + 2 ? 1 : 0;
-      if (level) {
-        gap = Math.max(gap, TICK_GAP_MS[level]!);
-        gapUntil = now + TICK_HOLD_MS;
-      }
-    }
-    if (now > gapUntil) gap = TICK_GAP_MS[0]!;
-    if (now - tickAt < gap) {
-      tickReq = requestAnimationFrame(applyTick);
-      return;
-    }
-    tickAt = now;
-    tick.toggleAttribute("data-tick");
-  };
   const refresh = () => {
-    if (!tickReq) tickReq = requestAnimationFrame(applyTick);
-  };
-  const onScroll = () => {
-    if (refl) refresh();
-    onView();
+    if (!refl || tickReq) return;
+    tickReq = requestAnimationFrame(() => {
+      tickReq = 0;
+      tick.toggleAttribute("data-tick");
+    });
   };
 
   // A CSS transition or animation that moves the host or an ancestor (left,
@@ -982,7 +1087,7 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
   let followReq = 0;
   const moving = () =>
     document.getAnimations().some((a) => {
-      // Scroll-driven animations follow the scroll, which onScroll handles.
+      // Scroll-driven animations follow the scroll, which onView handles.
       if (a.playState !== "running" || a.timeline !== document.timeline) return false;
       const target = (a.effect as KeyframeEffect | null)?.target;
       const end = a.effect?.getComputedTiming().endTime;
@@ -1013,7 +1118,7 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
 
   const ro = new ResizeObserver(onResize);
   ro.observe(host);
-  addEventListener("scroll", onScroll, { passive: true });
+  addEventListener("scroll", onView, { passive: true });
   addEventListener("resize", onView, { passive: true });
   document.addEventListener("transitionrun", onMotion, { capture: true, passive: true });
   document.addEventListener("animationstart", onMotion, { capture: true, passive: true });
@@ -1070,7 +1175,7 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
       clearTimeout(fieldTimer);
       cancelAnimationFrame(tickReq);
       cancelAnimationFrame(followReq);
-      removeEventListener("scroll", onScroll);
+      removeEventListener("scroll", onView);
       removeEventListener("resize", onView);
       document.removeEventListener("transitionrun", onMotion, { capture: true });
       document.removeEventListener("animationstart", onMotion, { capture: true });
@@ -1082,6 +1187,7 @@ export function createLiquidGlass(host: HTMLElement, options: LiquidGlassOptions
         else host.style.removeProperty("anchor-name");
       }
       host.classList.remove("lg-host");
+      host.removeAttribute("data-lg-sizing");
     },
   };
 }
