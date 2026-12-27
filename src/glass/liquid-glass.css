@@ -79,6 +79,23 @@
   pointer-events: none;
 }
 
+/* While the size moves (set by liquid-glass.ts) the shadow's and the
+   caustic's blur would be painted anew for every frame. On a compositor layer
+   the GPU blurs them. Not at rest: there the painted result is cheaper. */
+.lg-host[data-lg-sizing]::before,
+.lg-host[data-lg-sizing] > .lg-caustic {
+  will-change: transform;
+}
+
+/* WebKit paints these two on the CPU, and again for every frame that scrolls,
+   so there they always have a layer. */
+@supports (font: -apple-system-body) {
+  .lg-host::before,
+  .lg-caustic {
+    will-change: transform;
+  }
+}
+
 /* A near-invisible fill as page content right under the glass, positioned
    by liquid-glass.ts; refresh() toggles its alpha between 1/255 and 2/255 so
    Chromium sees a change under the glass and redraws it. Alpha, not opacity:
@@ -105,6 +122,12 @@
    compositor layer here would become the backdrop of the layers above it. */
 .lg-reflect {
   z-index: 1;
+  border-radius: 0;
+}
+
+/* The pane and the reflection in one; overhangs like the reflection and is
+   cut the same way. */
+.lg-merged {
   border-radius: 0;
 }
 
@@ -205,6 +228,7 @@
 /* Additive reflection of the light source, so the edge survives on black.
    No mix-blend-mode: it would turn the host into a backdrop root. */
 .lg-spec {
+  transform: none; /* no backdrop filter, so no layer of its own either */
   background: rgb(255 255 255 / var(--lg-spec, 0.13));
   --lg-arc: var(--lg-arc-glint);
 }

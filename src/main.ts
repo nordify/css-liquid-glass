@@ -279,8 +279,8 @@ if (!supportsRefraction) {
     notice.innerHTML = `
       <p><strong>You are seeing the fallback.</strong> ${
         ios
-          ? "On iPhone and iPad every browser runs on Safari's engine, which cannot do the refraction yet. Open this page in Chrome or Edge on a computer or an Android phone."
-          : "Your browser cannot display the full effect yet, so the glass is only frosted. Open this page in Chrome, Edge, Arc, Brave or Opera to see it work."
+          ? "On iPhone and iPad every browser runs on Safari's engine, which cannot do the refraction yet. Open this page in Chrome or another Chromium-based browser on a computer or an Android phone."
+          : "Your browser cannot display the full effect yet, so the glass is only frosted. Open this page in Chrome or another Chromium-based browser to see it work."
       }</p>
       <button type="button" aria-label="Close">&times;</button>`;
     notice.querySelector("button")!.addEventListener("click", () => {
